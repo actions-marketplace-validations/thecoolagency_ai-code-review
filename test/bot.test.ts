@@ -192,6 +192,176 @@ describe('code review bot', () => {
     expect(mockCodeReview).not.toHaveBeenCalled();
   });
 
+  /**
+   * Generated output is the worst thing a review can be spent on: large
+   * enough to crowd out real changes, not written by hand, and replaced
+   * wholesale by the next build. This repository watched the bot review its
+   * own 7.8 MB committed bundle and post findings about it.
+   */
+  test('a dist/ file is skipped when nothing is configured', async () => {
+    mockAccessToken();
+    mockCompare({
+      commits: [{ sha: 'head-sha' }],
+      files: [
+        { filename: 'dist/index.js', status: 'modified', patch: PATCH },
+      ],
+    });
+
+    // No comment endpoint mocked: any attempt to post would throw via nock.
+    await probot.receive({ name: 'pull_request', payload } as any);
+
+    expect(mockCodeReview).not.toHaveBeenCalled();
+  });
+
+  test('a lockfile is skipped when nothing is configured', async () => {
+    mockAccessToken();
+    mockCompare({
+      commits: [{ sha: 'head-sha' }],
+      files: [
+        { filename: 'package-lock.json', status: 'modified', patch: PATCH },
+      ],
+    });
+
+    await probot.receive({ name: 'pull_request', payload } as any);
+
+    expect(mockCodeReview).not.toHaveBeenCalled();
+  });
+
+  // The default must not reach past its own entries: a path that merely
+  // starts with the same letters is a different file.
+  test('the default does not skip a source file with a similar name', async () => {
+    mockAccessToken();
+    mockCompare({
+      commits: [{ sha: 'head-sha' }],
+      files: [
+        { filename: 'distribution/notes.ts', status: 'modified', patch: PATCH },
+      ],
+    });
+    nock('https://api.github.com')
+      .post(/\/repos\/hiimbex\/testing-things\/pulls\/1\/comments/)
+      .reply(200, {});
+
+    await probot.receive({ name: 'pull_request', payload } as any);
+
+    expect(mockCodeReview).toHaveBeenCalled();
+  });
+
+  /**
+   * Pins the limit, so nobody reads the default as broader than it is. Entries
+   * match from the repository root, so a monorepo's `packages/web/dist/` is
+   * NOT covered and has to be named in that project's own settings. Asserted
+   * rather than merely documented because it is the first thing someone will
+   * assume works, and the README now says plainly that it does not.
+   */
+  test('the default is root-anchored and misses a nested dist/', async () => {
+    mockAccessToken();
+    mockCompare({
+      commits: [{ sha: 'head-sha' }],
+      files: [
+        { filename: 'packages/web/dist/app.js', status: 'modified', patch: PATCH },
+      ],
+    });
+    nock('https://api.github.com')
+      .post(/\/repos\/hiimbex\/testing-things\/pulls\/1\/comments/)
+      .reply(200, {});
+
+    await probot.receive({ name: 'pull_request', payload } as any);
+
+    expect(mockCodeReview).toHaveBeenCalled();
+  });
+
+  // Same limit for an exact entry: only the lockfile at the root is covered.
+  test('the default does not cover a nested lockfile', async () => {
+    mockAccessToken();
+    mockCompare({
+      commits: [{ sha: 'head-sha' }],
+      files: [
+        { filename: 'frontend/package-lock.json', status: 'modified', patch: PATCH },
+      ],
+    });
+    nock('https://api.github.com')
+      .post(/\/repos\/hiimbex\/testing-things\/pulls\/1\/comments/)
+      .reply(200, {});
+
+    await probot.receive({ name: 'pull_request', payload } as any);
+
+    expect(mockCodeReview).toHaveBeenCalled();
+  });
+
+  /**
+   * A blank IGNORE is treated as unset and falls back to the default rather
+   * than meaning "skip nothing". That is this code's choice, not a platform
+   * limit - `''` and undefined are distinguishable, and `||` conflates
+   * them. Only a saved empty
+   * list carries that meaning, which needs the store and so is asserted in
+   * key-resolution.test.ts rather than here. Both halves are tested because
+   * the asymmetry should be deliberate, not an accident of `||`.
+   */
+  test('an empty IGNORE falls back to the default', async () => {
+    process.env.IGNORE = '   ';
+
+    mockAccessToken();
+    mockCompare({
+      commits: [{ sha: 'head-sha' }],
+      files: [
+        { filename: 'dist/index.js', status: 'modified', patch: PATCH },
+      ],
+    });
+
+    await probot.receive({ name: 'pull_request', payload } as any);
+
+    expect(mockCodeReview).not.toHaveBeenCalled();
+  });
+
+  /**
+   * Every other case here sends a single file, so an implementation that
+   * bailed out of the whole pull request on meeting one ignored file would
+   * pass them all. This sends both kinds at once and checks that the
+   * reviewed one still gets through.
+   */
+  test('an ignored file does not suppress its unignored neighbour', async () => {
+    mockAccessToken();
+    mockCompare({
+      commits: [{ sha: 'head-sha' }],
+      files: [
+        { filename: 'dist/index.js', status: 'modified', patch: PATCH },
+        { filename: 'src/app.ts', status: 'modified', patch: PATCH },
+      ],
+    });
+    nock('https://api.github.com')
+      .post(/\/repos\/hiimbex\/testing-things\/pulls\/1\/comments/)
+      .reply(200, {});
+
+    await probot.receive({ name: 'pull_request', payload } as any);
+
+    // Exactly once: the neighbour, and not the ignored file as well.
+    expect(mockCodeReview).toHaveBeenCalledTimes(1);
+  });
+
+  /**
+   * An explicit list replaces the default rather than adding to it, so an
+   * installation that wants its generated output reviewed can say so. If the
+   * two were unioned instead, there would be no way back.
+   */
+  test('an explicit IGNORE replaces the default instead of adding to it', async () => {
+    process.env.IGNORE = 'docs/';
+
+    mockAccessToken();
+    mockCompare({
+      commits: [{ sha: 'head-sha' }],
+      files: [
+        { filename: 'dist/index.js', status: 'modified', patch: PATCH },
+      ],
+    });
+    nock('https://api.github.com')
+      .post(/\/repos\/hiimbex\/testing-things\/pulls\/1\/comments/)
+      .reply(200, {});
+
+    await probot.receive({ name: 'pull_request', payload } as any);
+
+    expect(mockCodeReview).toHaveBeenCalled();
+  });
+
   test('skips removed files', async () => {
     mockAccessToken();
     mockCompare({

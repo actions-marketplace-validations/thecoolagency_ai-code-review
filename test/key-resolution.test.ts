@@ -393,7 +393,9 @@ describe('per-installation review options', () => {
    * inputs — saying nothing, and saying something wrong — produced the most
    * expensive possible behaviour on the customer's own API key. A huge patch
    * is a lockfile or a minified bundle, where the review is worthless and the
-   * bill is largest.
+   * bill is largest. Those two are now skipped earlier and more cheaply by
+   * DEFAULT_IGNORE_LIST; this cap is what still catches generated files that
+   * no list anticipated.
    */
   describe('the default cap is finite', () => {
     // Comfortably past DEFAULT_MAX_PATCH_LENGTH (100_000).
@@ -401,7 +403,14 @@ describe('per-installation review options', () => {
       commits: [{ sha: 'head-sha' }],
       files: [
         {
-          filename: 'package-lock.json',
+          // A plainly ordinary source path, not the lockfile this used to
+          // use. Lockfiles are now covered by DEFAULT_IGNORE_LIST, so one
+          // never reaches the size check at all and these cases could not
+          // distinguish a cap that was removed from a file that was skipped
+          // earlier. Named so that no present or future entry in that list
+          // could plausibly match it: the cap is what is under test here,
+          // and nothing about the path should suggest otherwise.
+          filename: 'src/large-file.ts',
           status: 'modified',
           patch: '+'.repeat(150_000),
         },
@@ -634,6 +643,32 @@ describe('per-installation review options', () => {
 
     mockAccessToken();
     mockCompare();
+
+    await probot.receive({
+      name: 'pull_request',
+      payload: { ...payload, action: 'opened' },
+    } as any);
+
+    expect(mockCodeReview).toHaveBeenCalled();
+  });
+
+  test('an emptied ignore list also beats the built-in default', async () => {
+    // The case above proves an emptied list beats a deployment-wide IGNORE.
+    // With no IGNORE set there is still the built-in default to beat, and
+    // dist/ is in it - so without this, "skip nothing" would quietly stop
+    // meaning nothing for exactly the files the default names.
+    delete process.env.IGNORE;
+    mockedStore.getSettings.mockResolvedValue(
+      settings({ openaiApiKey: 'sk-customer', ignore: '' }),
+    );
+
+    mockAccessToken();
+    mockCompare({
+      commits: [{ sha: 'head-sha' }],
+      files: [
+        { filename: 'dist/index.js', status: 'modified', patch: PATCH },
+      ],
+    });
 
     await probot.receive({
       name: 'pull_request',

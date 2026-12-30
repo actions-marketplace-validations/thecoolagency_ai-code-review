@@ -81,7 +81,7 @@ installation's own settings take precedence over `MAX_PATCH_LENGTH` and
 | `top_p`               | Nucleus sampling parameter (`0` is allowed).                                                                                                          | `1`                             |
 | `max_tokens`          | Maximum tokens in the model response.                                                                                                                 | Model default                   |
 | `MAX_PATCH_LENGTH`    | Skip files whose patch exceeds this many characters. `unlimited`, `none`, `off` or `infinity` removes the cap entirely.                               | `100000`                        |
-| `IGNORE`              | Newline-separated list of file paths to skip. One whole path per line — see below.                                                                    | —                               |
+| `IGNORE`              | Newline-separated list of file paths to skip. One whole path per line — see below. Setting it **replaces** the built-in default.                      | A built-in list — see below     |
 | `TARGET_LABEL`        | If set, only review pull requests carrying this label.                                                                                                | —                               |
 | `OPENAI_TIMEOUT_MS`   | Per-request timeout. Files are reviewed sequentially, so a hung request stalls the whole run.                                                         | `120000`                        |
 | `OPENAI_MAX_RETRIES`  | Retries for failed API requests.                                                                                                                      | `2`                             |
@@ -105,6 +105,60 @@ package-lock.json
 `action/` skips `action/index.cjs` and `action/src/bot.d.ts` alike;
 `package-lock.json` skips exactly that file. A renamed file is matched on its
 new path, since that is the one GitHub reports.
+
+#### The built-in default
+
+With nothing configured — no `IGNORE` and no list saved in an installation's
+settings — these are skipped:
+
+```
+node_modules/
+dist/
+build/
+vendor/
+coverage/
+.next/
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+```
+
+These are common generated and dependency paths rather than strictly
+generated output — `vendor/` in particular often holds deliberately committed
+dependencies. Reviewing any of them is a poor use of the budget: they are
+large enough to crowd out the real changes, they are not written by hand so a
+finding in them is not actionable, and most are replaced wholesale by the next
+build. This repository watched the App review its own 7.8 MB committed bundle
+and post findings about it.
+
+**These are matched from the repository root, like every other entry.** In a
+monorepo, `dist/` skips `dist/app.js` but *not* `packages/web/dist/app.js`,
+and `package-lock.json` does not cover `frontend/package-lock.json`. Add the
+nested paths to that project's own settings:
+
+```
+packages/web/dist/
+frontend/package-lock.json
+```
+
+#### Precedence
+
+An installation's saved list wins; then `IGNORE`; then this default. Each
+**replaces** the one below it rather than adding to it, so an installation
+that wants its generated output reviewed can have it, and saving an empty
+list still means "skip nothing".
+
+The settings page pre-fills its ignore box with this list when an
+installation has stored nothing, so what will be skipped is visible there
+rather than only here. Saving then records it explicitly, and emptying the
+box means "skip nothing" — unambiguously, since the box is never empty
+merely because nothing was configured.
+
+One asymmetry worth knowing: an empty or whitespace-only `IGNORE` cannot be
+told apart from an unset one, so it falls back to this default. Only a saved
+empty list in the settings page means "skip nothing". Paths specific to one
+project, such as this repository's own `action/`, belong in that project's
+settings rather than in the default.
 
 ### Hosting the App
 

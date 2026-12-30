@@ -1,4 +1,5 @@
 import { Context, Probot } from 'probot';
+import { resolveIgnoreList } from './ignore-defaults.js';
 
 import { Chat } from './chat.js';
 import { reportConfigProblems } from './config-check.js';
@@ -103,24 +104,6 @@ const patchLimit = (
 
   return parsed;
 };
-
-/**
- * One path per line, trimmed, blanks dropped.
- *
- * Shared by the environment and the settings store so the two cannot drift.
- * Splitting on /\r?\n/ and trimming matters for the environment in
- * particular: a list pasted with Windows line endings used to yield entries
- * ending in \r, which match no repository path, so the whole list silently
- * did nothing while appearing to be set.
- */
-const parseIgnoreList = (raw: string): string[] =>
-  raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line !== '');
-
-const envIgnoreList = (): string[] =>
-  parseIgnoreList(process.env.IGNORE || process.env.ignore || '');
 
 /**
  * Whether a changed file is covered by the ignore list.
@@ -242,10 +225,11 @@ export const robot = (app: Probot) => {
       // Compare against null, not truthiness: a stored empty string means the
       // customer cleared the list and wants nothing ignored, which is not the
       // same as never having set one and inheriting the deployment's default.
-      ignoreList:
-        stored?.ignore != null
-          ? parseIgnoreList(stored.ignore)
-          : envIgnoreList(),
+      //
+      // The default applies only when nothing is configured anywhere: no
+      // stored list and no IGNORE. Either one replaces it entirely, so an
+      // installation that wants a generated directory reviewed can have it.
+      ignoreList: resolveIgnoreList(stored?.ignore),
     };
   };
 
