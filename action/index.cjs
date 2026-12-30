@@ -185751,7 +185751,7 @@ function wrappy (fn, cb) {
 
 /***/ }),
 
-/***/ 4130:
+/***/ 52002:
 /***/ ((__unused_webpack_module, __webpack_exports__, __nccwpck_require__) => {
 
 "use strict";
@@ -198683,6 +198683,305 @@ ${patch}
     }
 }
 
+;// CONCATENATED MODULE: ./src/crypto-core.ts
+/**
+ * Envelope encryption for customer API keys: the parts both the read and the
+ * write path need.
+ *
+ * Keys are encrypted with AES-256-GCM under a master key held in the
+ * ENCRYPTION_KEY environment variable, never in the database. GCM is
+ * authenticated, so a row edited in the database fails to decrypt rather
+ * than yielding attacker-chosen plaintext.
+ *
+ * What that does not cover, since the claim is easy to over-read: someone who
+ * can write to the table can still delete a row, and can still put back an
+ * older envelope that was genuinely encrypted for the same installation —
+ * both are authentic ciphertexts, so neither is detectable here. A counter
+ * inside the envelope would not fix the rollback either, which is what the
+ * previous version of this comment claimed: whoever restores the old
+ * ciphertext restores its counter with it, since they are the same bytes.
+ * Catching it needs a monotonic value kept somewhere that cannot be rolled
+ * back alongside the row. Raised on PR #6, correcting the commit before it.
+ * Forging a new value, moving one between installations, or editing one in
+ * place are all caught.
+ *
+ * Every envelope is also bound to where it is stored, by passing that as
+ * additional authenticated data. Authentication alone says a ciphertext was
+ * produced under the master key; it does not say it belongs in the row it was
+ * read from. Without this, a key copied from one installation's row into
+ * another's would decrypt cleanly there, and that installation would bill its
+ * reviews to the first customer's account. The context is required rather
+ * than optional so that a new call site cannot silently omit it.
+ *
+ * The binding is to the installation id, not to the deployment, so it does
+ * not separate two deployments that share an ENCRYPTION_KEY and a database
+ * restored between them: the same installation's envelope is valid in both.
+ * Binding to a deployment identifier as well would fix that, at the cost of
+ * making the key and that identifier a matched pair an operator has to keep
+ * together. Not done; the guarantee is "same key domain, different row".
+ * Raised on PR #6.
+ *
+ * Nothing here calls node:crypto. That is deliberate: see crypto-write.ts for
+ * why the cipher calls are split across two modules.
+ */
+const ALGORITHM = 'aes-256-gcm';
+const IV_LENGTH = 12; // 96 bits, the size GCM is specified for
+const KEY_LENGTH = 32; // 256 bits
+const TAG_LENGTH = 16; // GCM's full tag; a shorter one weakens it
+const crypto_core_VERSION = 'v1';
+class EncryptionKeyError extends Error {
+}
+/**
+ * Decode a candidate master key, or say why it cannot be one.
+ *
+ * Takes the value rather than reading the environment, so a caller holding a
+ * key from somewhere else — a preflight check validating a deployment's
+ * configuration, say — gets a verdict on the key it is actually holding.
+ * masterKey() is this applied to ENCRYPTION_KEY.
+ */
+const decodeMasterKey = (configured, name = 'ENCRYPTION_KEY') => {
+    if (!configured || configured.trim() === '') {
+        throw new EncryptionKeyError(`${name} is not set`);
+    }
+    // Buffer.from(x, 'base64') never throws: it silently drops characters
+    // outside the alphabet, so "abc!!def" decodes as "abcdef" and a key with a
+    // stray character in it can still come out the right length and be accepted
+    // as a different key. Checking the alphabet is what makes that loud. Both
+    // the standard and URL-safe alphabets are allowed, with or without padding,
+    // because an operator may paste either and both decode correctly.
+    //
+    // What this cannot catch: a typo that is itself valid base64 of the right
+    // length. That is a legitimate 32-byte key, just not the right one, and no
+    // amount of validation distinguishes it from the intended one — it shows up
+    // as every stored row failing to decrypt. Hence the rotation warning in the
+    // README rather than a promise of safety here.
+    if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(configured.trim())) {
+        throw new EncryptionKeyError(`${name} is not base64: it contains characters outside the ` +
+            'alphabet, which would be silently dropped');
+    }
+    const decoded = Buffer.from(configured.trim(), 'base64');
+    if (decoded.length !== KEY_LENGTH) {
+        throw new EncryptionKeyError(`${name} must decode to ${KEY_LENGTH} bytes, got ${decoded.length}`);
+    }
+    return decoded;
+};
+/**
+ * The master key, decoded from base64.
+ *
+ * Read on each call rather than at module load so that a process can start
+ * (and serve the webhook with an env-var key) even when no master key is
+ * configured; only the paths that actually touch stored keys fail.
+ */
+const masterKey = () => decodeMasterKey(process.env.ENCRYPTION_KEY);
+const hasEncryptionKey = () => {
+    try {
+        masterKey();
+        return true;
+    }
+    catch (error) {
+        // Only a key problem answers "no". A bare catch here would also swallow
+        // anything unexpected thrown on the way — a bug added to masterKey later,
+        // say — and report a missing key, sending an operator after the wrong
+        // thing entirely. Raised on PR #6.
+        if (error instanceof EncryptionKeyError) {
+            return false;
+        }
+        throw error;
+    }
+};
+/**
+ * What an envelope is bound to.
+ *
+ * `installationKey` for a stored customer key, `SESSION` for a signed-in
+ * session cookie. A session is not stored per row, but passing a distinct
+ * context keeps a session envelope from being accepted as a stored key, or
+ * the other way round.
+ *
+ * The id is a number rather than `number | string` so that 1 and "1" cannot
+ * produce the same context from two call sites that disagree about the type.
+ */
+const installationKey = (installationId) => {
+    // The AAD is what binds a stored key to one installation, so everything the
+    // row-binding guarantee rests on comes down to this string. TypeScript's
+    // `number` does not get us there: NaN, Infinity, 1.5 and -1 are all numbers,
+    // and each would produce an envelope that no sane later call could reproduce
+    // — `installation:NaN:openai_api_key` is a context, and a stable one, so the
+    // failure would not even be loud. Raised on PR #6.
+    //
+    // A GitHub installation id is a positive integer, so require exactly that
+    // and fail here rather than three layers down at a decrypt that cannot
+    // explain itself.
+    if (!Number.isSafeInteger(installationId) || installationId <= 0) {
+        throw new TypeError(`installation id must be a positive whole number, got ${installationId}`);
+    }
+    return `installation:${installationId}:openai_api_key`;
+};
+const SESSION = 'session';
+
+;// CONCATENATED MODULE: ./src/config-check.ts
+
+// `typeof` rather than a bare undefined check. The signature says string,
+// which TypeScript enforces for its own callers, but configProblems takes an
+// environment object from outside and the type vanishes at runtime: a null
+// made this throw on .trim(). A preflight whose whole job is to explain a
+// broken configuration is the worst place to crash on one. Raised on PR #6;
+// not reachable from process.env, whose values are always strings.
+const isSet = (value) => typeof value === 'string' && value.trim() !== '';
+const configProblems = (env = process.env) => {
+    const problems = [];
+    const hasStore = isSet(env.DATABASE_URL);
+    const hasKey = isSet(env.ENCRYPTION_KEY);
+    const hasId = isSet(env.GITHUB_CLIENT_ID);
+    const hasSecret = isSet(env.GITHUB_CLIENT_SECRET);
+    if (!hasStore) {
+        // No database: this is either the GitHub Action or a deployment running
+        // without the settings feature at all. Flag only the variables that make
+        // no sense on their own, so the Action stays quiet.
+        if (hasKey) {
+            problems.push({
+                level: 'warning',
+                variable: 'ENCRYPTION_KEY',
+                message: 'ENCRYPTION_KEY is set but DATABASE_URL is not, so there is nothing ' +
+                    'to encrypt. The settings page is disabled and no customer can ' +
+                    'store a key.',
+            });
+        }
+        if (hasId || hasSecret) {
+            problems.push({
+                level: 'warning',
+                variable: 'DATABASE_URL',
+                message: 'OAuth credentials are set but DATABASE_URL is not. Sign-in would ' +
+                    'succeed and then have nowhere to save a key.',
+            });
+        }
+        return problems;
+    }
+    if (!hasKey) {
+        problems.push({
+            level: 'error',
+            variable: 'ENCRYPTION_KEY',
+            message: 'DATABASE_URL is set but ENCRYPTION_KEY is not. Keys are encrypted ' +
+                'before they are stored, so every read and write of a customer key ' +
+                'will fail. Generate one with: npm run generate-key',
+        });
+    }
+    else {
+        // Set is not the same as usable: the base64 alphabet and the decoded
+        // length both have to hold, because Buffer.from(x, 'base64') silently
+        // drops characters outside the alphabet and a mangled key can still come
+        // out the right size. Validate the value from the env passed in, not from
+        // process.env — otherwise this reports on the ambient key while claiming
+        // to describe the one it was handed.
+        try {
+            decodeMasterKey(env.ENCRYPTION_KEY);
+        }
+        catch (e) {
+            problems.push({
+                level: 'error',
+                variable: 'ENCRYPTION_KEY',
+                message: `ENCRYPTION_KEY is set but unusable: ${e instanceof Error ? e.message : String(e)}. It must be ${KEY_LENGTH} random bytes, base64. Generate one ` +
+                    'with: npm run generate-key',
+            });
+        }
+    }
+    // Both or neither. One without the other is always a half-finished step on
+    // the App's settings page — most often the secret, which does not exist
+    // until it is explicitly created and is not the App's private key.
+    if (hasId !== hasSecret) {
+        problems.push({
+            level: 'error',
+            variable: hasId ? 'GITHUB_CLIENT_SECRET' : 'GITHUB_CLIENT_ID',
+            message: hasId
+                ? 'GITHUB_CLIENT_ID is set but GITHUB_CLIENT_SECRET is not. The ' +
+                    'secret is created on the App settings page and shown once; it is ' +
+                    'not the App private key.'
+                : 'GITHUB_CLIENT_SECRET is set but GITHUB_CLIENT_ID is not.',
+        });
+    }
+    else if (!hasId) {
+        problems.push({
+            level: 'error',
+            variable: 'GITHUB_CLIENT_ID',
+            message: 'DATABASE_URL is set but the OAuth credentials are not. Nobody can ' +
+                'sign in to the settings page, so no customer can store a key.',
+        });
+    }
+    // A store plus an accepted shared key is a multi-tenant deployment billing
+    // every customer's reviews to one account. The escape hatch is documented
+    // and deliberate — single-tenant deployments want exactly this — so it is a
+    // warning, not an error. It is also the most expensive thing to leave on by
+    // accident, which is why it is said out loud rather than left implicit.
+    if (isSet(env.OPENAI_API_KEY) && env.ALLOW_SHARED_KEY === 'true') {
+        problems.push({
+            level: 'warning',
+            variable: 'ALLOW_SHARED_KEY',
+            message: 'DATABASE_URL, OPENAI_API_KEY and ALLOW_SHARED_KEY=true are all set. ' +
+                'Every installation without its own stored key will bill its reviews ' +
+                'to that one account. Intended only for a single-tenant deployment.',
+        });
+    }
+    // Set but not accepted: the shared key is ignored here, which is the safe
+    // behaviour but not obviously what the operator expected.
+    if (isSet(env.OPENAI_API_KEY) && env.ALLOW_SHARED_KEY !== 'true') {
+        problems.push({
+            level: 'warning',
+            variable: 'OPENAI_API_KEY',
+            message: 'OPENAI_API_KEY is set but ignored, because DATABASE_URL is set and ' +
+                'ALLOW_SHARED_KEY is not true. Installations without a stored key ' +
+                'get the comment pointing at the settings page, not this key. Unset ' +
+                'it to make that explicit.',
+        });
+    }
+    if (!isSet(env.APP_BASE_URL)) {
+        problems.push({
+            level: 'warning',
+            variable: 'APP_BASE_URL',
+            message: 'APP_BASE_URL is not set, so links and the OAuth redirect are built ' +
+                'from the request Host header. That works behind a single trusted ' +
+                'proxy and breaks confusingly anywhere else — the redirect must also ' +
+                'match a Callback URL registered on the App.',
+        });
+    }
+    return problems;
+};
+let alreadyReported = false;
+/**
+ * Log any problems, once per process.
+ *
+ * The "once" is enforced rather than assumed. robot() is called once in a
+ * running deployment, but not in tests or in any setup that builds the app
+ * more than once, and a doc comment claiming behaviour the code does not
+ * guarantee is how a reader gets misled. The problems are still returned on
+ * every call, so a caller can act on them; only the logging is suppressed.
+ *
+ * Deliberately not fatal. These routes are serverless functions: throwing
+ * here would take down the webhook handler too, so a deployment that cannot
+ * store keys would also stop reviewing pull requests for installations whose
+ * keys are already stored. Logging loudly leaves the working half working.
+ * `npm run doctor` is the fail-loudly version, for use before traffic.
+ */
+/** Let a test observe the logging again. Not used in production. */
+const resetConfigReporting = () => {
+    alreadyReported = false;
+};
+const reportConfigProblems = (env = process.env) => {
+    const problems = configProblems(env);
+    if (alreadyReported) {
+        return problems;
+    }
+    alreadyReported = true;
+    for (const problem of problems) {
+        const line = `[config] ${problem.message}`;
+        if (problem.level === 'error') {
+            console.error(line);
+        }
+        else {
+            console.warn(line);
+        }
+    }
+    return problems;
+};
+
 ;// CONCATENATED MODULE: ./src/diff.ts
 const HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 /**
@@ -198723,6 +199022,302 @@ const reviewAnchorLine = (patch) => {
     return lastAdded !== null && lastAdded !== void 0 ? lastAdded : lastContext;
 };
 
+// EXTERNAL MODULE: external "node:crypto"
+var external_node_crypto_ = __nccwpck_require__(6005);
+;// CONCATENATED MODULE: ./src/crypto.ts
+
+
+/**
+ * The read path: turning a stored envelope back into a key.
+ *
+ * This is the only crypto the GitHub Action reaches. It is kept apart from the
+ * write path (crypto-write.ts) so the Action's bundle cannot contain the
+ * write path at all — see that file for what goes wrong when it does.
+ */
+
+const decrypt = (envelope, context) => {
+    const parts = envelope.split('.');
+    if (parts.length !== 4 || parts[0] !== crypto_core_VERSION) {
+        throw new Error('ciphertext is not a recognised envelope');
+    }
+    const [, iv, authTag, ciphertext] = parts;
+    // Check the sizes before handing them to the cipher. Node accepts an
+    // 11-byte IV and an 8-byte tag for AES-256-GCM without complaint, and a
+    // truncated tag weakens the authentication this whole scheme rests on —
+    // forgery resistance drops with every byte dropped. base64url decoding is
+    // permissive too, so a mangled field arrives as a short buffer rather than
+    // an error. Rejecting here turns all of that into one clear failure instead
+    // of a confusing one at final(). Raised by a reviewer on PR #6.
+    const ivBytes = Buffer.from(iv, 'base64url');
+    const tagBytes = Buffer.from(authTag, 'base64url');
+    const bodyBytes = Buffer.from(ciphertext, 'base64url');
+    if (ivBytes.length !== IV_LENGTH) {
+        throw new Error(`ciphertext envelope has a ${ivBytes.length}-byte IV, expected ${IV_LENGTH}`);
+    }
+    if (tagBytes.length !== TAG_LENGTH) {
+        throw new Error(`ciphertext envelope has a ${tagBytes.length}-byte authentication tag, expected ${TAG_LENGTH}`);
+    }
+    if (bodyBytes.length === 0) {
+        throw new Error('ciphertext envelope carries no ciphertext');
+    }
+    const decipher = (0,external_node_crypto_.createDecipheriv)(ALGORITHM, masterKey(), ivBytes);
+    decipher.setAAD(Buffer.from(context, 'utf8'));
+    decipher.setAuthTag(tagBytes);
+    return Buffer.concat([decipher.update(bodyBytes), decipher.final()]).toString('utf8');
+};
+
+;// CONCATENATED MODULE: ./src/store.ts
+var store_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
+    function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
+    return new (P || (P = Promise))(function (resolve, reject) {
+        function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
+        function rejected(value) { try { step(generator["throw"](value)); } catch (e) { reject(e); } }
+        function step(result) { result.done ? resolve(result.value) : adopt(result.value).then(fulfilled, rejected); }
+        step((generator = generator.apply(thisArg, _arguments || [])).next());
+    });
+};
+
+let client = null;
+let connecting = null;
+/**
+ * Bumped by every close(), so a connect can tell whether the store was shut
+ * down while it was still opening.
+ *
+ * Without it, close() and a concurrent sql() fight over one `client` slot: the
+ * connect in flight at shutdown resolves and assigns `client`, a request
+ * arriving mid-shutdown assigns over it, and close() then ends whichever
+ * happens to be there — leaking the first and closing the one that request is
+ * about to use. Raised by a reviewer on PR #6; reproduced before fixing.
+ */
+let generation = 0;
+// Trimmed, to agree with config-check's notion of "set". Without it
+// DATABASE_URL=" " made the preflight report no database while this said
+// there was one and handed postgres(" ") to the driver. Raised on PR #6.
+const isConfigured = () => { var _a; return Boolean((_a = process.env.DATABASE_URL) === null || _a === void 0 ? void 0 : _a.trim()); };
+/**
+ * The driver is imported on first use, not at module load.
+ *
+ * src/bot.ts is also bundled into the GitHub Action, which has no database
+ * and must not pay to initialise one. Loading lazily also keeps the driver
+ * (ESM-only) out of the way of the CommonJS test transform.
+ *
+ * Exported for store-write.ts, which shares this connection rather than
+ * opening a second one. Not part of the store's public API: callers outside
+ * these two modules should use the functions below, not raw SQL.
+ */
+const sql = () => store_awaiter(void 0, void 0, void 0, function* () {
+    var _a;
+    // Trimmed, like isConfigured(). The previous commit trimmed only that one,
+    // which left a direct caller here handing postgres(" ") to the driver while
+    // the rest of the app considered the database unconfigured.
+    const url = (_a = process.env.DATABASE_URL) === null || _a === void 0 ? void 0 : _a.trim();
+    if (!url) {
+        throw new Error('DATABASE_URL is not set');
+    }
+    if (client) {
+        return client;
+    }
+    // Cache the in-flight import, not just its result. Two requests arriving
+    // together would both see a null client, both await the import, and both
+    // construct a client; one would then be overwritten and leak its
+    // connection, which is exactly what max: 1 is meant to prevent.
+    if (!connecting) {
+        const startedIn = generation;
+        const attempt = __nccwpck_require__.e(/* import() */ 552).then(__nccwpck_require__.bind(__nccwpck_require__, 72552)).then(({ default: postgres }) => store_awaiter(void 0, void 0, void 0, function* () {
+            const created = postgres(url, {
+                // One connection per function instance. Point DATABASE_URL at the
+                // provider's pooled endpoint (pgbouncer) rather than raising this:
+                // serverless scales by instance count, so a per-instance pool just
+                // multiplies the connections the database has to hold open.
+                max: 1,
+                idle_timeout: 20,
+                connect_timeout: 10,
+                // Prepared statements are not supported through most poolers in
+                // transaction mode.
+                prepare: false,
+                onnotice: () => { },
+            });
+            // close() ran while this connect was in flight. Caching it now would
+            // either leak it, or have close() end a client a later request is
+            // already waiting on. Hand it back to the driver and fail this call
+            // instead: whoever asked can ask again, and will get a connection from
+            // the current generation.
+            if (startedIn !== generation) {
+                // Awaited rather than detached. Two reasons, both measured:
+                // close() documents that it waits for every client opened before
+                // it, "including one still being opened", and a `void`ed end() let
+                // close() return while this one was still shutting down — the doc
+                // comment promised something the code did not do. And if end()
+                // rejects, a detached promise is an unhandled rejection, which on
+                // current Node terminates the process; failing to hang up a
+                // connection during shutdown should not take the process with it.
+                // Raised on PR #6.
+                try {
+                    yield created.end({ timeout: 5 });
+                }
+                catch (e) {
+                    console.warn('failed to hang up a settings connection abandoned at shutdown', e);
+                }
+                throw new Error('the settings store was closed while connecting');
+            }
+            client = created;
+            return created;
+        }));
+        connecting = attempt;
+        // A failed import or connect must not stay cached, or the process can
+        // never connect again. Clear it only while it is still the current
+        // attempt: close() may have cleared it already, and a later sql() may
+        // have put its own attempt there, which this one has no business
+        // discarding. Doing it unconditionally would strand a connect another
+        // caller is awaiting — the next call would find both `client` and
+        // `connecting` empty and open a second client, which is what max: 1
+        // exists to prevent.
+        //
+        // The generation guard above makes a stale attempt always reject, so this
+        // handler now runs after every close() that catches a connect in flight,
+        // where before it ran only on a genuine failure. Raised on PR #6; the
+        // interleaving needed to observe it could not be reproduced, because the
+        // replacement attempt resolves from the module cache before this handler
+        // runs. Guarded because it is correct, not because a test caught it.
+        void attempt.catch(() => {
+            if (connecting === attempt) {
+                connecting = null;
+            }
+        });
+    }
+    return connecting;
+});
+/**
+ * Close the pool. For tests and graceful shutdown.
+ *
+ * Shutdown is not terminal: a sql() after this opens a fresh connection, which
+ * is what the tests rely on. What it guarantees is that every client opened
+ * before this call is ended — including one still being opened — and that it
+ * never ends a client belonging to a later call.
+ */
+const store_close = () => store_awaiter(void 0, void 0, void 0, function* () {
+    // Everything opened up to here belongs to the generation being shut down.
+    generation += 1;
+    // Take both the cached promise and the cached client now, before any
+    // awaiting. Reading `client` after the await instead is what made the first
+    // attempt at this wrong: a request arriving mid-shutdown fills the slot
+    // while close() is waiting, and close() then ends that one — the connection
+    // its caller is about to use — rather than the one it set out to close.
+    const pending = connecting;
+    const closing = client;
+    connecting = null;
+    if (closing) {
+        client = null;
+    }
+    // Wait for a connect from the generation just closed. It ends itself on
+    // finding that generation gone, so this waits for that to happen rather
+    // than closing anything here. Without the wait, close() could return while
+    // a connection it is responsible for is still being opened. A connect that
+    // failed leaves nothing to close, so its rejection is not an error here.
+    if (pending) {
+        yield pending.catch(() => { });
+    }
+    if (closing) {
+        yield closing.end({ timeout: 5 });
+    }
+});
+// The installation id is passed in, not read from the row, so that the key is
+// decrypted under the id it was looked up by. Taking it from the row would
+// authenticate the envelope against whatever id the row itself carries, which
+// is the value an attacker who could move rows about would control.
+const toSettings = (installationId, row) => ({
+    // Only SQL NULL means "no key stored". An empty string is not absent, it is
+    // a malformed envelope, and testing truthiness here skipped decryption for
+    // it — so a blanked row read as "this installation never set a key", which
+    // on a deployment with ALLOW_SHARED_KEY=true quietly moves its reviews onto
+    // the operator's account. That is the one outcome the AAD binding exists to
+    // prevent, and it would have come from trusting a column's contents. Sent
+    // through decrypt instead, where it fails loudly and the caller abandons
+    // the review rather than falling back. Raised on PR #6.
+    openaiApiKey: row.openai_api_key === null || row.openai_api_key === undefined
+        ? null
+        : decrypt(row.openai_api_key, installationKey(installationId)),
+    maxPatchLength: row.max_patch_length,
+    ignore: row.ignore_paths,
+});
+/**
+ * Settings for one installation, or null when the store is not configured or
+ * holds no row. Decryption failures are not swallowed: a row that will not
+ * decrypt means the master key changed, and silently reviewing nothing would
+ * hide that.
+ */
+const getSettings = (installationId) => store_awaiter(void 0, void 0, void 0, function* () {
+    if (!isConfigured()) {
+        return null;
+    }
+    const rows = yield (yield sql()) `
+    SELECT openai_api_key, max_patch_length, ignore_paths
+      FROM installation_settings
+     WHERE installation_id = ${installationId}
+  `;
+    return rows.length ? toSettings(installationId, rows[0]) : null;
+});
+/**
+ * What the settings page needs: whether a key is set, and the options, with
+ * no decryption. Rendering the page must not depend on the master key still
+ * matching every stored row, or one bad row would take the page down.
+ */
+const getView = (installationId) => store_awaiter(void 0, void 0, void 0, function* () {
+    const absent = { hasKey: false, maxPatchLength: null, ignore: null };
+    if (!isConfigured()) {
+        return absent;
+    }
+    const rows = yield (yield sql()) `
+    -- NULLIF so a blank key is not reported as configured. getSettings
+    -- treats blank as unusable, so without this the settings page said a key
+    -- was stored while reviews said there was none usable. Raised on PR #6.
+    SELECT NULLIF(openai_api_key, '') IS NOT NULL AS has_key,
+           max_patch_length,
+           ignore_paths
+      FROM installation_settings
+     WHERE installation_id = ${installationId}
+  `;
+    if (!rows.length) {
+        return absent;
+    }
+    return {
+        hasKey: rows[0].has_key,
+        maxPatchLength: rows[0].max_patch_length,
+        ignore: rows[0].ignore_paths,
+    };
+});
+const deleteApiKey = (installationId) => store_awaiter(void 0, void 0, void 0, function* () {
+    yield (yield sql()) `
+    UPDATE installation_settings
+       SET openai_api_key = NULL,
+           updated_at = now()
+     WHERE installation_id = ${installationId}
+  `;
+});
+const putOptions = (installationId, options) => store_awaiter(void 0, void 0, void 0, function* () {
+    yield (yield sql()) `
+    INSERT INTO installation_settings
+                (installation_id, max_patch_length, ignore_paths)
+         VALUES (${installationId}, ${options.maxPatchLength}, ${options.ignore})
+    ON CONFLICT (installation_id)
+      DO UPDATE SET max_patch_length = ${options.maxPatchLength},
+                    ignore_paths = ${options.ignore},
+                    updated_at = now()
+  `;
+});
+/**
+ * Forget an installation entirely. Called when the App is uninstalled, so a
+ * customer who removes it stops having their key stored here.
+ */
+const forgetInstallation = (installationId) => store_awaiter(void 0, void 0, void 0, function* () {
+    if (!isConfigured()) {
+        return;
+    }
+    yield (yield sql()) `
+    DELETE FROM installation_settings WHERE installation_id = ${installationId}
+  `;
+});
+
 ;// CONCATENATED MODULE: ./src/bot.ts
 var bot_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
     function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
@@ -198735,10 +199330,117 @@ var bot_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _argu
 };
 
 
-const OPENAI_API_KEY = 'OPENAI_API_KEY';
-const MAX_PATCH_LENGTH = process.env.MAX_PATCH_LENGTH
-    ? +process.env.MAX_PATCH_LENGTH
-    : Infinity;
+
+
+const APP_PAGE = 'https://github.com/apps/codereview-ai-tca';
+/**
+ * Where a customer sets their own key. Falls back to the App's GitHub page
+ * when the deployment has not been told its own URL, which is better than
+ * linking nowhere.
+ */
+const settingsUrl = () => {
+    var _a;
+    // Trimmed: APP_BASE_URL=" " is truthy, and linked customers at
+    // " /api/settings". config-check already treats it as unset.
+    const base = (_a = process.env.APP_BASE_URL) === null || _a === void 0 ? void 0 : _a.trim();
+    return base ? `${base.replace(/\/$/, '')}/api/settings` : APP_PAGE;
+};
+/**
+ * The default cap on a single file's patch, in characters.
+ *
+ * Chosen to be generous for code and ungenerous for everything else. A real
+ * source file's diff is rarely past a few thousand characters; what runs to
+ * six figures is lockfiles, minified bundles, generated clients and vendored
+ * directories — exactly the files where a review is worthless and the bill is
+ * largest. Roughly 25k tokens, so one such file is cents rather than
+ * fractions of a cent, and a pull request full of them is real money.
+ *
+ * This is a default, not a judgement about any particular repository. Raise
+ * it, lower it, or switch it off with MAX_PATCH_LENGTH.
+ */
+const DEFAULT_MAX_PATCH_LENGTH = 100000;
+/** Values that ask, in so many words, for no limit at all. */
+const UNLIMITED = new Set(['unlimited', 'none', 'off', 'infinity']);
+/**
+ * The patch-size limit a value asks for.
+ *
+ * Every source goes through here — the environment and the settings store
+ * alike. Parsed rather than coerced: `+'banana'` is NaN, and every comparison
+ * with NaN is false, so a bad value would not raise the limit but remove it,
+ * sending patches of any size to the API. Zero and negatives are refused for
+ * the mirror-image reason: they would silently skip every file.
+ *
+ * Absent and invalid both fall back to DEFAULT_MAX_PATCH_LENGTH rather than
+ * to no limit. Falling back to no limit made the two worst inputs — saying
+ * nothing, and saying something wrong — produce the most expensive possible
+ * behaviour, on the customer's own API key. A typo in a deployment variable
+ * should not quietly become an open tab.
+ *
+ * No limit is still available, but it has to be asked for: MAX_PATCH_LENGTH
+ * set to `unlimited`, `none`, `off` or `infinity`.
+ */
+const patchLimit = (raw, source) => {
+    // Trimmed before the blank check: '' meant "use the default" but '   '
+    // fell through to Number('   '), which is 0, and was reported as an invalid
+    // limit. Blank is blank however it is spelled. Raised on PR #6.
+    const value = typeof raw === 'string' ? raw.trim() : raw;
+    if (value === null || value === undefined || value === '') {
+        return DEFAULT_MAX_PATCH_LENGTH;
+    }
+    if (typeof raw === 'string' && UNLIMITED.has(raw.trim().toLowerCase())) {
+        return Infinity;
+    }
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        // Name the source: an operator reading this needs to know whether to fix
+        // a deployment variable or an installation's saved settings. Say what
+        // was used instead, so the warning is not just a complaint.
+        console.warn(`${source} is not a positive whole number, falling back to ` +
+            `${DEFAULT_MAX_PATCH_LENGTH}: ${raw}`);
+        return DEFAULT_MAX_PATCH_LENGTH;
+    }
+    return parsed;
+};
+/**
+ * One path per line, trimmed, blanks dropped.
+ *
+ * Shared by the environment and the settings store so the two cannot drift.
+ * Splitting on /\r?\n/ and trimming matters for the environment in
+ * particular: a list pasted with Windows line endings used to yield entries
+ * ending in \r, which match no repository path, so the whole list silently
+ * did nothing while appearing to be set.
+ */
+const parseIgnoreList = (raw) => raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+const envIgnoreList = () => parseIgnoreList(process.env.IGNORE || process.env.ignore || '');
+/**
+ * Whether a changed file is covered by the ignore list.
+ *
+ * An entry matches a path exactly, except one ending in `/`, which matches
+ * everything beneath that directory. Exact matching alone cannot express
+ * "skip this generated directory": this repository's own `action/` holds
+ * twenty-odd build artefacts whose names change with the bundle, so listing
+ * each is both unreadable and stale after the next build — and the bot
+ * reviewing its own committed bundle is most of the review traffic here.
+ *
+ * A trailing slash is safe to give this meaning because no file's path ends
+ * in one, so no list that already worked changes meaning.
+ */
+const isIgnored = (filename, ignoreList) => ignoreList.some((entry) => entry.endsWith('/') ? filename.startsWith(entry) : filename === entry);
+/**
+ * Whether the deployment-wide OPENAI_API_KEY may be used to serve an
+ * installation.
+ *
+ * On a multi-tenant deployment it must not be: it would silently bill the
+ * operator for every customer's reviews and make the per-installation key
+ * unreachable. Having a settings store configured is taken as the signal that
+ * the deployment is multi-tenant, so the shared key is refused there unless
+ * an operator opts in explicitly. Single-tenant deployments and the GitHub
+ * Action have no store and are unaffected.
+ */
+const sharedKeyAllowed = () => !isConfigured() || process.env.ALLOW_SHARED_KEY === 'true';
 const postFallbackComment = (context, filename, body) => {
     const repo = context.repo();
     return context.octokit.issues.createComment({
@@ -198749,32 +199451,139 @@ const postFallbackComment = (context, filename, body) => {
     });
 };
 const robot = (app) => {
-    const loadChat = (context) => bot_awaiter(void 0, void 0, void 0, function* () {
-        if (process.env.OPENAI_API_KEY) {
-            return new chat_Chat(process.env.OPENAI_API_KEY);
+    // Say so, loudly and once, if the deployment is configured in a way that
+    // cannot work. Every check is conditioned on DATABASE_URL, so this is
+    // silent in the GitHub Action, which has no database and no settings page.
+    reportConfigProblems();
+    /**
+     * Resolve the key and options for the installation this event belongs to.
+     *
+     * Order matters: the installation's own key wins, so a customer who sets
+     * one is never served by somebody else's.
+     */
+    const loadConfig = (context) => bot_awaiter(void 0, void 0, void 0, function* () {
+        var _a, _b, _c;
+        const installationId = (_a = context.payload.installation) === null || _a === void 0 ? void 0 : _a.id;
+        let stored = null;
+        if (isConfigured() && installationId) {
+            try {
+                stored = yield getSettings(installationId);
+            }
+            catch (e) {
+                // A store that is configured but unreachable is an operator problem,
+                // not the customer's. Say so in the log and fall through rather than
+                // telling them to set a key they have already set.
+                console.error(`reading settings for installation ${installationId} failed`, e);
+                return null;
+            }
+        }
+        // A stored key that is blank is unusable, not absent. ?? falls back only
+        // for null and undefined, so '' reached new Chat('') and surfaced as an
+        // authentication error from OpenAI rather than as the configuration
+        // problem it is. The settings page rejects a blank key, so this is
+        // reachable only by writing the row directly — the same narrow path as a
+        // blanked ciphertext column.
+        //
+        // Deliberately NOT falling back to the shared key here, which is what the
+        // review suggesting `||` would have done: that routes the installation's
+        // reviews to the operator's account because its own key is unreadable,
+        // the exact outcome the row binding exists to prevent. An installation
+        // with an unusable key of its own is told to set one. Raised on PR #6.
+        const storedKey = (_b = stored === null || stored === void 0 ? void 0 : stored.openaiApiKey) === null || _b === void 0 ? void 0 : _b.trim();
+        const apiKey = (stored === null || stored === void 0 ? void 0 : stored.openaiApiKey) === null || (stored === null || stored === void 0 ? void 0 : stored.openaiApiKey) === undefined
+            ? sharedKeyAllowed()
+                ? (_c = process.env.OPENAI_API_KEY) === null || _c === void 0 ? void 0 : _c.trim()
+                : undefined
+            : storedKey;
+        if (!apiKey) {
+            yield reportMissingKey(context);
+            return null;
+        }
+        return {
+            chat: new chat_Chat(apiKey),
+            // A stored limit is validated exactly like a configured one. The column
+            // is an INTEGER so it cannot hold NaN, but nothing stops a zero or a
+            // negative reaching it out of band, and either would skip every file.
+            maxPatchLength: (stored === null || stored === void 0 ? void 0 : stored.maxPatchLength) != null
+                ? patchLimit(stored.maxPatchLength, `the saved patch-size limit for installation ${installationId}`)
+                : patchLimit(process.env.MAX_PATCH_LENGTH, 'MAX_PATCH_LENGTH'),
+            // Compare against null, not truthiness: a stored empty string means the
+            // customer cleared the list and wants nothing ignored, which is not the
+            // same as never having set one and inheriting the deployment's default.
+            ignoreList: (stored === null || stored === void 0 ? void 0 : stored.ignore) != null
+                ? parseIgnoreList(stored.ignore)
+                : envIgnoreList(),
+        };
+    });
+    /**
+     * Tell the customer how to set a key, staying quiet on `synchronize`.
+     *
+     * `synchronize` fires on each commit, and repeating this comment there
+     * would bury the pull request in identical notices. That is the only case
+     * suppressed: this is not idempotent, so a reopened pull request or a
+     * redelivered webhook can still produce a second notice. Making it so would
+     * mean searching the pull request's existing comments for a marker before
+     * posting, which costs an API call on a path that is already the unhappy
+     * one. Worth doing if duplicates turn out to annoy anyone in practice.
+     */
+    const reportMissingKey = (context) => bot_awaiter(void 0, void 0, void 0, function* () {
+        if (context.payload.action === 'synchronize') {
+            console.log('no API key configured; staying quiet on synchronize');
+            return;
         }
         const repo = context.repo();
         try {
-            const { data } = (yield context.octokit.request('GET /repos/{owner}/{repo}/actions/variables/{name}', {
-                owner: repo.owner,
-                repo: repo.repo,
-                name: OPENAI_API_KEY,
-            }));
-            if (!(data === null || data === void 0 ? void 0 : data.value)) {
-                return null;
-            }
-            return new chat_Chat(data.value);
-        }
-        catch (_a) {
             yield context.octokit.issues.createComment({
                 repo: repo.repo,
                 owner: repo.owner,
                 issue_number: context.pullRequest().pull_number,
-                body: `Seems you are using me but didn't set OPENAI_API_KEY in Variables/Secrets for this repo. You could follow the [readme](https://github.com/thecoolagency/ChatGPT-CodeReview) for more information.`,
+                // The migration line earns its place: until this version the key was
+                // read from the repository's OPENAI_API_KEY Actions variable, which is
+                // what the old README told people to set. Without saying so, an
+                // installation that did exactly that is told no key is set — which
+                // from where they are standing is simply false, and sends them to
+                // re-check a variable that is still sitting there being ignored.
+                body: `No OpenAI API key is set for this installation, so there is nothing to review with.\n\n` +
+                    `An owner of this account can add one on the [settings page](${settingsUrl()}). The key is encrypted before it is stored, is never displayed again, and is deleted if the App is uninstalled.\n\n` +
+                    `_Upgrading from an earlier version? The \`OPENAI_API_KEY\` repository *Actions variable* is no longer read — a repository variable is visible to anyone who can see the repository's settings, which is the wrong place for a credential. Setting the key on the settings page replaces it._`,
             });
-            return null;
+        }
+        catch (e) {
+            console.error('could not post the missing-key comment', e);
         }
     });
+    // Forget a customer's key when they uninstall. Keeping credentials for an
+    // installation that no longer exists would be indefensible, and the
+    // privacy policy promises otherwise.
+    app.on('installation.deleted', (context) => bot_awaiter(void 0, void 0, void 0, function* () {
+        const installationId = context.payload.installation.id;
+        if (!isConfigured()) {
+            return;
+        }
+        try {
+            yield forgetInstallation(installationId);
+            console.info(`forgot settings for installation ${installationId}`);
+        }
+        catch (e) {
+            console.error(`could not forget settings for installation ${installationId}`, e);
+            // Rethrow. Swallowing this returned 200, so GitHub recorded the
+            // delivery as succeeded and the customer's key stayed in the database
+            // with nothing left to prompt another attempt — the one failure mode
+            // the privacy promise cannot afford. Throwing makes Probot answer 500,
+            // which GitHub records as a failed delivery.
+            //
+            // Be clear about what that does and does not buy. GitHub does NOT
+            // retry a failed delivery on its own; the documentation is explicit
+            // that failed deliveries are not automatically redelivered. What a 500
+            // gets is a delivery recorded as failed, visible under the App's
+            // Advanced settings and redeliverable for three days, by hand or by a
+            // scheduled job calling POST /app/hook/deliveries/{id}/attempts. So
+            // this turns a silent permanent leak into a recorded, recoverable one
+            // — which is worth having, but is not deletion on its own. Nothing
+            // redelivers within those three days unless someone sets that up.
+            throw e;
+        }
+    }));
     app.on([
         'pull_request.opened',
         // A reopen carries no new commit, so without this nothing would ever
@@ -198786,14 +199595,11 @@ const robot = (app) => {
         'pull_request.ready_for_review',
         'pull_request.synchronize',
     ], (context) => bot_awaiter(void 0, void 0, void 0, function* () {
-        var _b;
+        var _d;
         const repo = context.repo();
-        const chat = yield loadChat(context);
-        if (!chat) {
-            console.log('Chat initialized failed');
-            return 'no chat';
-        }
         const pull_request = context.payload.pull_request;
+        // Check the payload before spending a database round trip or a comment
+        // on a pull request that is not eligible for review at all.
         if (pull_request.state === 'closed' ||
             pull_request.locked ||
             pull_request.draft) {
@@ -198802,11 +199608,17 @@ const robot = (app) => {
         }
         const target_label = process.env.TARGET_LABEL;
         if (target_label &&
-            (!((_b = pull_request.labels) === null || _b === void 0 ? void 0 : _b.length) ||
+            (!((_d = pull_request.labels) === null || _d === void 0 ? void 0 : _d.length) ||
                 pull_request.labels.every((label) => label.name !== target_label))) {
             console.log('no target label attached');
             return 'no target label attached';
         }
+        const config = yield loadConfig(context);
+        if (!config) {
+            console.log('no review configuration available for this installation');
+            return 'no chat';
+        }
+        const { chat, maxPatchLength, ignoreList } = config;
         const data = yield context.octokit.repos.compareCommits({
             owner: repo.owner,
             repo: repo.repo,
@@ -198824,10 +199636,7 @@ const robot = (app) => {
             const filesNames = (files === null || files === void 0 ? void 0 : files.map((file) => file.filename)) || [];
             changedFiles = changedFiles === null || changedFiles === void 0 ? void 0 : changedFiles.filter((file) => filesNames.includes(file.filename));
         }
-        const ignoreList = (process.env.IGNORE || process.env.ignore || '')
-            .split('\n')
-            .filter((v) => v !== '');
-        changedFiles = changedFiles === null || changedFiles === void 0 ? void 0 : changedFiles.filter((file) => !ignoreList.includes(file.filename));
+        changedFiles = changedFiles === null || changedFiles === void 0 ? void 0 : changedFiles.filter((file) => !isIgnored(file.filename, ignoreList));
         if (!(changedFiles === null || changedFiles === void 0 ? void 0 : changedFiles.length)) {
             console.log('no change found');
             return 'no change';
@@ -198839,7 +199648,7 @@ const robot = (app) => {
             if (file.status !== 'modified' && file.status !== 'added') {
                 continue;
             }
-            if (!patch || patch.length > MAX_PATCH_LENGTH) {
+            if (!patch || patch.length > maxPatchLength) {
                 console.log(`${file.filename} skipped because its diff is too large`);
                 continue;
             }
@@ -206800,6 +207609,9 @@ module.exports = JSON.parse('[[[0,44],"disallowed_STD3_valid"],[[45,46],"valid"]
 /******/ 		return module.exports;
 /******/ 	}
 /******/ 	
+/******/ 	// expose the modules object (__webpack_modules__)
+/******/ 	__nccwpck_require__.m = __webpack_modules__;
+/******/ 	
 /************************************************************************/
 /******/ 	/* webpack/runtime/define property getters */
 /******/ 	(() => {
@@ -206810,6 +207622,28 @@ module.exports = JSON.parse('[[[0,44],"disallowed_STD3_valid"],[[45,46],"valid"]
 /******/ 					Object.defineProperty(exports, key, { enumerable: true, get: definition[key] });
 /******/ 				}
 /******/ 			}
+/******/ 		};
+/******/ 	})();
+/******/ 	
+/******/ 	/* webpack/runtime/ensure chunk */
+/******/ 	(() => {
+/******/ 		__nccwpck_require__.f = {};
+/******/ 		// This file contains only the entry chunk.
+/******/ 		// The chunk loading function for additional chunks
+/******/ 		__nccwpck_require__.e = (chunkId) => {
+/******/ 			return Promise.all(Object.keys(__nccwpck_require__.f).reduce((promises, key) => {
+/******/ 				__nccwpck_require__.f[key](chunkId, promises);
+/******/ 				return promises;
+/******/ 			}, []));
+/******/ 		};
+/******/ 	})();
+/******/ 	
+/******/ 	/* webpack/runtime/get javascript chunk filename */
+/******/ 	(() => {
+/******/ 		// This function allow to reference async chunks
+/******/ 		__nccwpck_require__.u = (chunkId) => {
+/******/ 			// return url for filenames based on template
+/******/ 			return "" + chunkId + ".index.cjs.js";
 /******/ 		};
 /******/ 	})();
 /******/ 	
@@ -206842,12 +207676,54 @@ module.exports = JSON.parse('[[[0,44],"disallowed_STD3_valid"],[[45,46],"valid"]
 /******/ 	
 /******/ 	if (typeof __nccwpck_require__ !== 'undefined') __nccwpck_require__.ab = __dirname + "/";
 /******/ 	
+/******/ 	/* webpack/runtime/require chunk loading */
+/******/ 	(() => {
+/******/ 		// no baseURI
+/******/ 		
+/******/ 		// object to store loaded chunks
+/******/ 		// "1" means "loaded", otherwise not loaded yet
+/******/ 		var installedChunks = {
+/******/ 			179: 1
+/******/ 		};
+/******/ 		
+/******/ 		// no on chunks loaded
+/******/ 		
+/******/ 		var installChunk = (chunk) => {
+/******/ 			var moreModules = chunk.modules, chunkIds = chunk.ids, runtime = chunk.runtime;
+/******/ 			for(var moduleId in moreModules) {
+/******/ 				if(__nccwpck_require__.o(moreModules, moduleId)) {
+/******/ 					__nccwpck_require__.m[moduleId] = moreModules[moduleId];
+/******/ 				}
+/******/ 			}
+/******/ 			if(runtime) runtime(__nccwpck_require__);
+/******/ 			for(var i = 0; i < chunkIds.length; i++)
+/******/ 				installedChunks[chunkIds[i]] = 1;
+/******/ 		
+/******/ 		};
+/******/ 		
+/******/ 		// require() chunk loading for javascript
+/******/ 		__nccwpck_require__.f.require = (chunkId, promises) => {
+/******/ 			// "1" is the signal for "already loaded"
+/******/ 			if(!installedChunks[chunkId]) {
+/******/ 				if(true) { // all chunks have JS
+/******/ 					installChunk(require("./" + __nccwpck_require__.u(chunkId)));
+/******/ 				} else installedChunks[chunkId] = 1;
+/******/ 			}
+/******/ 		};
+/******/ 		
+/******/ 		// no external install chunk
+/******/ 		
+/******/ 		// no HMR
+/******/ 		
+/******/ 		// no HMR manifest
+/******/ 	})();
+/******/ 	
 /************************************************************************/
 var __webpack_exports__ = {};
 // This entry need to be wrapped in an IIFE because it need to be isolated against other modules in the chunk.
 (() => {
 const { run } = __nccwpck_require__(93159);
-const { robot } = __nccwpck_require__(4130);
+const { robot } = __nccwpck_require__(52002);
 
 run(robot);
 
