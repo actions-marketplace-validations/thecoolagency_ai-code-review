@@ -1,5 +1,6 @@
 import { Context, Probot } from 'probot';
-import { resolveIgnoreList } from './ignore-defaults.js';
+import { isIgnored, resolveIgnoreList } from './ignore-defaults.js';
+import { describeError } from './log.js';
 
 import { Chat } from './chat.js';
 import { reportConfigProblems } from './config-check.js';
@@ -106,24 +107,6 @@ const patchLimit = (
 };
 
 /**
- * Whether a changed file is covered by the ignore list.
- *
- * An entry matches a path exactly, except one ending in `/`, which matches
- * everything beneath that directory. Exact matching alone cannot express
- * "skip this generated directory": this repository's own `action/` holds
- * twenty-odd build artefacts whose names change with the bundle, so listing
- * each is both unreadable and stale after the next build — and the bot
- * reviewing its own committed bundle is most of the review traffic here.
- *
- * A trailing slash is safe to give this meaning because no file's path ends
- * in one, so no list that already worked changes meaning.
- */
-const isIgnored = (filename: string, ignoreList: string[]): boolean =>
-  ignoreList.some((entry) =>
-    entry.endsWith('/') ? filename.startsWith(entry) : filename === entry,
-  );
-
-/**
  * Whether the deployment-wide OPENAI_API_KEY may be used to serve an
  * installation.
  *
@@ -179,7 +162,7 @@ export const robot = (app: Probot) => {
         // telling them to set a key they have already set.
         console.error(
           `reading settings for installation ${installationId} failed`,
-          e,
+          describeError(e),
         );
         return null;
       }
@@ -269,7 +252,10 @@ export const robot = (app: Probot) => {
           `_Upgrading from an earlier version? The \`OPENAI_API_KEY\` repository *Actions variable* is no longer read — a repository variable is visible to anyone who can see the repository's settings, which is the wrong place for a credential. Setting the key on the settings page replaces it._`,
       });
     } catch (e) {
-      console.error('could not post the missing-key comment', e);
+      console.error(
+        'could not post the missing-key comment',
+        describeError(e),
+      );
     }
   };
 
@@ -289,7 +275,7 @@ export const robot = (app: Probot) => {
     } catch (e) {
       console.error(
         `could not forget settings for installation ${installationId}`,
-        e,
+        describeError(e),
       );
 
       // Rethrow. Swallowing this returned 200, so GitHub recorded the
@@ -436,12 +422,12 @@ export const robot = (app: Probot) => {
             // to a plain PR comment keeps the review rather than dropping it.
             console.error(
               `anchored comment for ${file.filename} failed, falling back`,
-              e,
+              describeError(e),
             );
             await postFallbackComment(context, file.filename, res);
           }
         } catch (e) {
-          console.error(`review ${file.filename} failed`, e);
+          console.error(`review ${file.filename} failed`, describeError(e));
         }
       }
 

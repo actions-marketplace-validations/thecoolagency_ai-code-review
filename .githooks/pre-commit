@@ -1,0 +1,79 @@
+#!/bin/sh
+#
+# Rebuild the committed Action bundle when the code it is built from changes.
+#
+# action/index.cjs is build output that is committed, because the GitHub
+# Action runs it directly rather than building on the runner. CI already fails
+# when the committed bundle disagrees with a fresh build, but that check runs
+# after the push: on PR #8 the bundle job went red for a change to src/http.ts
+# that had been committed, pushed and opened as a pull request before anyone
+# knew the bundle was stale. Rebuilding here is the same check, moved to the
+# point where fixing it costs nothing.
+#
+# Installed by `npm run hooks`, which npm also runs on install via prepare.
+# Skip once with SKIP_BUNDLE_REBUILD=1 git commit, which is the escape hatch
+# for committing a work-in-progress that does not build yet.
+
+set -e
+
+if [ -n "$SKIP_BUNDLE_REBUILD" ]; then
+  exit 0
+fi
+
+INPUTS='^(src/|rollup\.config\.cjs|package(-lock)?\.json|tsconfig\.json)'
+
+# Only when the staged change could alter the bundle. src/ is what ncc
+# compiles; the two configs and the dependency set decide how.
+#
+# D is in the filter, not just ACMR: deleting a source file changes the bundle
+# as surely as editing one, and leaving it out meant a commit that removed a
+# src/ file skipped the rebuild entirely. Raised in review on PR #10;
+# confirmed by staging a deletion and watching the hook exit 0.
+if git diff --cached --name-only --diff-filter=ACMRD | grep -qE "$INPUTS"; then
+  :
+else
+  exit 0
+fi
+
+# npm run build reads the working tree, not the index. With a build input
+# partly staged, it would compile the unstaged version and stage that bundle
+# into a commit containing the staged one - a commit whose bundle does not
+# match its own source, which is the inconsistency this hook exists to
+# prevent, inverted. Measured: staging version A and then editing to version
+# B produced a commit with A's source and B's bundle.
+#
+# Refusing is deliberate. Stashing the unstaged half from inside a hook risks
+# the developer's uncommitted work if anything later fails, and silently
+# building the wrong half is how the bug happened. So the hook stops and the
+# person chooses.
+if git diff --name-only --diff-filter=ACMRD | grep -qE "$INPUTS"; then
+  echo "pre-commit: a file the bundle is built from has unstaged changes, so a" >&2
+  echo "            rebuild would not match what you are committing:" >&2
+  git diff --name-only --diff-filter=ACMRD | grep -E "$INPUTS" | sed 's/^/              /' >&2
+  echo "            Stage them, stash them, or commit with SKIP_BUNDLE_REBUILD=1" >&2
+  echo "            and rebuild action/ yourself afterwards." >&2
+  exit 1
+fi
+
+echo "pre-commit: bundle inputs changed, rebuilding action/ so it cannot go stale"
+
+# Output is not swallowed. Hiding it told the developer only that the build
+# failed, leaving them to run it again themselves to find out why - and the
+# compiler diagnostic is the whole reason they would.
+if ! npm run build; then
+  echo "pre-commit: npm run build failed (output above), so the bundle was" >&2
+  echo "            not rebuilt. Fix the build, or commit with" >&2
+  echo "            SKIP_BUNDLE_REBUILD=1." >&2
+  exit 1
+fi
+
+# --untracked-files=all for the same reason the CI job uses it: a build that
+# started emitting a new file under action/ would otherwise leave it untracked
+# and slip through. Nothing under action/ is gitignored.
+if [ -n "$(git status --porcelain --untracked-files=all -- action/)" ]; then
+  git add --all -- action/
+  echo "pre-commit: action/ was stale and has been rebuilt and staged:"
+  git status --short -- action/
+fi
+
+exit 0

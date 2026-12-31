@@ -185751,7 +185751,7 @@ function wrappy (fn, cb) {
 
 /***/ }),
 
-/***/ 80280:
+/***/ 33507:
 /***/ ((__unused_webpack_module, __webpack_exports__, __nccwpck_require__) => {
 
 "use strict";
@@ -185821,20 +185821,63 @@ const parseIgnoreList = (raw) => raw
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line !== '');
-const envIgnoreList = () => parseIgnoreList(process.env.IGNORE || process.env.ignore || '');
+/**
+ * Values that ask, in so many words, for nothing to be skipped.
+ *
+ * Saved settings can express "review everything" by storing an empty string,
+ * because the store keeps empty and absent apart. An environment variable
+ * cannot: IGNORE='' and an unset IGNORE are indistinguishable once read
+ * through `||`, and treating blank as "skip nothing" would mean a variable
+ * that failed to interpolate silently disabled the default. So the intent
+ * has to be spelled out, and it is spelled the way MAX_PATCH_LENGTH already
+ * spells its own opt-out, rather than inventing a second vocabulary.
+ *
+ * This matters for container and CI deployments, where environment variables
+ * are the only configuration surface and no settings page is reachable.
+ */
+const SKIP_NOTHING = new Set(['none', 'off', 'nothing', 'everything']);
+/**
+ * The deployment-wide list, or [] when IGNORE asks for nothing to be
+ * skipped, or null when it says nothing at all.
+ *
+ * Three outcomes rather than two: [] and null both have no entries, but []
+ * is a decision that must stop the fallback to the built-in default, and
+ * null must not.
+ */
+const envIgnoreList = () => {
+    var _a;
+    const raw = (_a = process.env.IGNORE) !== null && _a !== void 0 ? _a : process.env.ignore;
+    if (raw == null || raw.trim() === '') {
+        return null;
+    }
+    if (SKIP_NOTHING.has(raw.trim().toLowerCase())) {
+        return [];
+    }
+    // Any other non-blank value is a list. It cannot be checked for sense:
+    // a list whose entries match no path in the repository is indistinguishable
+    // from a typo, and both review everything. That was already true of IGNORE
+    // before the sentinel existed; what the sentinel adds is a way to mean it
+    // on purpose. Blank is the one case kept out of this, because a variable
+    // that failed to interpolate should not read as a decision.
+    return parseIgnoreList(raw);
+};
 /**
  * The list in force for an installation, given whatever it has stored.
  *
  * Kept as one function because the precedence is the whole point and was
  * previously spread across the call site: a stored list wins, then IGNORE,
- * then the built-in default. Only the last step is new.
+ * then the built-in default.
+ *
+ * Each step can say "skip nothing" and be obeyed: a stored empty string, or
+ * IGNORE set to none/off. What cannot say it is a blank IGNORE, which reads
+ * as unset.
  */
 const resolveIgnoreList = (stored) => {
+    var _a;
     if (stored != null) {
         return parseIgnoreList(stored);
     }
-    const fromEnv = envIgnoreList();
-    return fromEnv.length > 0 ? fromEnv : [...DEFAULT_IGNORE_LIST];
+    return (_a = envIgnoreList()) !== null && _a !== void 0 ? _a : [...DEFAULT_IGNORE_LIST];
 };
 /**
  * The list an installation inherits when it has stored nothing, as the
@@ -185849,6 +185892,88 @@ const resolveIgnoreList = (stored) => {
  * list.
  */
 const inheritedIgnoreText = () => resolveIgnoreList(null).join('\n');
+/**
+ * Whether one ignore entry covers one changed path.
+ *
+ * Matching is by path segment, at any depth. `dist/` covers `dist/app.js`
+ * and `packages/web/dist/app.js` alike; `package-lock.json` covers the one
+ * at the root and `frontend/package-lock.json`. Before this, matching was
+ * anchored to the repository root, which made the built-in default miss
+ * exactly the repositories that most need it: in a monorepo every generated
+ * directory lives under a workspace, so `dist/` skipped nothing at all while
+ * appearing to be configured. Measured before the change - `dist/app.js` was
+ * skipped and `packages/web/dist/app.js` was reviewed.
+ *
+ * A leading `/` anchors an entry to the root, for the case where only the
+ * top-level directory is meant. `/dist/` covers `dist/app.js` and nothing
+ * nested. No path in a repository starts with `/`, so no list that already
+ * worked can have used that form, and nothing silently changes meaning.
+ *
+ * The comparison is on segment boundaries rather than a bare substring, so
+ * `dist/` does not match `distribution/notes.ts` or `mydist/app.js`, and
+ * `package-lock.json` does not match `my-package-lock.json`. There is still
+ * no glob support: an entry is a literal path or directory, never a pattern.
+ */
+const covers = (filename, entry) => {
+    if (entry.startsWith('/')) {
+        const anchored = entry.slice(1);
+        return anchored.endsWith('/')
+            ? filename.startsWith(anchored)
+            : filename === anchored;
+    }
+    if (entry.endsWith('/')) {
+        return filename.startsWith(entry) || filename.includes(`/${entry}`);
+    }
+    return filename === entry || filename.endsWith(`/${entry}`);
+};
+/** Whether a changed file is covered by the ignore list. */
+const isIgnored = (filename, ignoreList) => ignoreList.some((entry) => covers(filename, entry));
+
+;// CONCATENATED MODULE: ./src/log.ts
+/**
+ * How a failed GitHub request is written to the log.
+ *
+ * `console.error('...', e)` on an Octokit error prints the whole error, and
+ * that includes `e.request.body` — the JSON payload of the request. For a
+ * review comment the payload is the review text, which is derived from the
+ * customer's code. Octokit redacts the authorization header but nothing else,
+ * so a 422 on a review comment used to put the review verbatim in the
+ * deployment's logs. Measured, not assumed: a mocked 422 printed
+ * `body: '{"commit_id":...,"body":"<the review>"}'`.
+ *
+ * The privacy policy at /api/privacy states that logs do not record diffs,
+ * review text or keys. This is what makes that true.
+ *
+ * The fields kept are an allowlist rather than a denylist. A denylist means
+ * every future addition to an error shape is logged until someone notices;
+ * an allowlist means it is omitted until someone decides otherwise, which is
+ * the right default for something written to a log this App's operator reads
+ * and its customers cannot.
+ */
+const describeError = (error) => {
+    var _a;
+    if (!(error instanceof Error)) {
+        return String(error);
+    }
+    // The stack is kept: its frames are function names and file positions, not
+    // data, and dropping it would make a genuine bug much harder to place. It
+    // already starts with "Error: <message>", so the message is not repeated.
+    const parts = [(_a = error.stack) !== null && _a !== void 0 ? _a : error.message];
+    const candidate = error;
+    if (typeof candidate.status === 'number') {
+        parts.push(`status ${candidate.status}`);
+    }
+    // The method and URL say which call failed; the body is what must not be
+    // here. Note that a URL can carry a path, which may name a file — the same
+    // thing the policy already says is logged — but never file contents.
+    const request = candidate.request;
+    if (request &&
+        typeof request.method === 'string' &&
+        typeof request.url === 'string') {
+        parts.push(`${request.method} ${request.url}`);
+    }
+    return parts.join(' — ');
+};
 
 ;// CONCATENATED MODULE: ./node_modules/openai/internal/tslib.mjs
 function __classPrivateFieldSet(receiver, state, value, kind, f) {
@@ -198905,7 +199030,51 @@ const installationKey = (installationId) => {
 };
 const SESSION = 'session';
 
+;// CONCATENATED MODULE: ./src/origin.ts
+/**
+ * Classify a configured origin.
+ *
+ * URL.origin does the normalizing: it drops a path, query or fragment, folds
+ * the host's case, and removes a default port, so a value compared against a
+ * browser's Origin header is in the same shape the browser sends.
+ */
+const readOrigin = (value) => {
+    let url;
+    try {
+        url = new URL(value);
+    }
+    catch (_a) {
+        return { kind: 'not-a-url', hasScheme: value.includes('://') };
+    }
+    // http is allowed because the integration suite and local development run
+    // against http://127.0.0.1. Production is https by virtue of the Secure
+    // cookies, which a browser will not send back over http anyway.
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+        return { kind: 'bad-scheme', scheme: url.protocol.replace(':', '') };
+    }
+    if (url.username !== '' || url.password !== '') {
+        return { kind: 'credentials', host: url.host };
+    }
+    if (url.pathname !== '/' || url.search !== '' || url.hash !== '') {
+        return { kind: 'extra-path', origin: url.origin };
+    }
+    return { kind: 'ok', origin: url.origin };
+};
+/**
+ * The origin to use, or null when the value cannot serve as one.
+ *
+ * Null here and an error from the preflight are the same set of inputs, by
+ * construction: both come from this one classifier.
+ */
+const usableOrigin = (value) => {
+    const verdict = readOrigin(value);
+    return verdict.kind === 'ok' || verdict.kind === 'extra-path'
+        ? verdict.origin
+        : null;
+};
+
 ;// CONCATENATED MODULE: ./src/config-check.ts
+
 
 // `typeof` rather than a bare undefined check. The signature says string,
 // which TypeScript enforces for its own callers, but configProblems takes an
@@ -198917,11 +199086,12 @@ const isSet = (value) => typeof value === 'string' && value.trim() !== '';
 /**
  * What is wrong with a configured origin, or null when nothing is.
  *
- * The split between error and warning tracks what src/http.ts does with the
- * value, so the preflight never promises more or less than the code
- * delivers. parseOrigin returns null for everything reported here as an
- * error, which makes sign-in fail closed; it normalizes the warning case
- * away and carries on.
+ * The reading is readOrigin in src/origin.ts, the same call src/http.ts
+ * makes, so the preflight cannot promise more or less than the code
+ * delivers. Everything reported here as an error is a value usableOrigin
+ * returns null for, which makes sign-in fail closed; the warning case is
+ * normalized away and carries on. The switch is exhaustive, so a new
+ * verdict will not compile until it is given a message here.
  *
  * Worth checking at all because a wrong APP_BASE_URL does not fail where it
  * is set. It surfaces later as two unrelated-looking errors — GitHub
@@ -198929,46 +199099,42 @@ const isSet = (value) => typeof value === 'string' && value.trim() !== '';
  * and neither names this variable.
  */
 const originFault = (value) => {
-    let url;
-    try {
-        url = new URL(value);
+    const verdict = readOrigin(value);
+    switch (verdict.kind) {
+        case 'ok':
+            return null;
+        case 'not-a-url':
+            return {
+                level: 'error',
+                because: verdict.hasScheme
+                    ? `is not a URL (${value}).`
+                    : `has no scheme (${value}).`,
+                consequence: 'Write it as a full origin, such as https://example.com. Without ' +
+                    'one, sign-in has no canonical origin and refuses every request.',
+            };
+        case 'bad-scheme':
+            return {
+                level: 'error',
+                because: `uses the ${verdict.scheme} scheme.`,
+                consequence: 'It must be http or https. Sign-in has no canonical origin and ' +
+                    'refuses every request.',
+            };
+        case 'credentials':
+            return {
+                level: 'error',
+                because: 'contains credentials before the host.',
+                consequence: `The host it actually resolves to is ${verdict.host}, which is ` +
+                    'not what it reads as. Remove them. Sign-in refuses every request ' +
+                    'until this is a plain origin.',
+            };
+        case 'extra-path':
+            return {
+                level: 'warning',
+                because: 'has a path, query or fragment.',
+                consequence: `Only the origin is used, so this behaves as ${verdict.origin}. ` +
+                    'Serving the App under a subpath is not supported.',
+            };
     }
-    catch (_a) {
-        return {
-            level: 'error',
-            because: value.includes('://')
-                ? `is not a URL (${value}).`
-                : `has no scheme (${value}).`,
-            consequence: 'Write it as a full origin, such as https://example.com. Without ' +
-                'one, sign-in has no canonical origin and refuses every request.',
-        };
-    }
-    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
-        return {
-            level: 'error',
-            because: `uses the ${url.protocol.replace(':', '')} scheme.`,
-            consequence: 'It must be http or https. Sign-in has no canonical origin and ' +
-                'refuses every request.',
-        };
-    }
-    if (url.username !== '' || url.password !== '') {
-        return {
-            level: 'error',
-            because: 'contains credentials before the host.',
-            consequence: `The host it actually resolves to is ${url.host}, which is not ` +
-                'what it reads as. Remove them. Sign-in refuses every request ' +
-                'until this is a plain origin.',
-        };
-    }
-    if (url.pathname !== '/' || url.search !== '' || url.hash !== '') {
-        return {
-            level: 'warning',
-            because: 'has a path, query or fragment.',
-            consequence: `Only the origin is used, so this behaves as ${url.origin}. ` +
-                'Serving the App under a subpath is not supported.',
-        };
-    }
-    return null;
 };
 const configProblems = (env = process.env) => {
     const problems = [];
@@ -199250,6 +199416,7 @@ var store_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _ar
     });
 };
 
+
 let client = null;
 let connecting = null;
 /**
@@ -199329,7 +199496,7 @@ const sql = () => store_awaiter(void 0, void 0, void 0, function* () {
                     yield created.end({ timeout: 5 });
                 }
                 catch (e) {
-                    console.warn('failed to hang up a settings connection abandoned at shutdown', e);
+                    console.warn('failed to hang up a settings connection abandoned at shutdown', describeError(e));
                 }
                 throw new Error('the settings store was closed while connecting');
             }
@@ -199506,6 +199673,7 @@ var bot_awaiter = (undefined && undefined.__awaiter) || function (thisArg, _argu
 
 
 
+
 const APP_PAGE = 'https://github.com/apps/codereview-ai-tca';
 /**
  * Where a customer sets their own key. Falls back to the App's GitHub page
@@ -199576,20 +199744,6 @@ const patchLimit = (raw, source) => {
     return parsed;
 };
 /**
- * Whether a changed file is covered by the ignore list.
- *
- * An entry matches a path exactly, except one ending in `/`, which matches
- * everything beneath that directory. Exact matching alone cannot express
- * "skip this generated directory": this repository's own `action/` holds
- * twenty-odd build artefacts whose names change with the bundle, so listing
- * each is both unreadable and stale after the next build — and the bot
- * reviewing its own committed bundle is most of the review traffic here.
- *
- * A trailing slash is safe to give this meaning because no file's path ends
- * in one, so no list that already worked changes meaning.
- */
-const isIgnored = (filename, ignoreList) => ignoreList.some((entry) => entry.endsWith('/') ? filename.startsWith(entry) : filename === entry);
-/**
  * Whether the deployment-wide OPENAI_API_KEY may be used to serve an
  * installation.
  *
@@ -199633,7 +199787,7 @@ const robot = (app) => {
                 // A store that is configured but unreachable is an operator problem,
                 // not the customer's. Say so in the log and fall through rather than
                 // telling them to set a key they have already set.
-                console.error(`reading settings for installation ${installationId} failed`, e);
+                console.error(`reading settings for installation ${installationId} failed`, describeError(e));
                 return null;
             }
         }
@@ -199711,7 +199865,7 @@ const robot = (app) => {
             });
         }
         catch (e) {
-            console.error('could not post the missing-key comment', e);
+            console.error('could not post the missing-key comment', describeError(e));
         }
     });
     // Forget a customer's key when they uninstall. Keeping credentials for an
@@ -199727,7 +199881,7 @@ const robot = (app) => {
             console.info(`forgot settings for installation ${installationId}`);
         }
         catch (e) {
-            console.error(`could not forget settings for installation ${installationId}`, e);
+            console.error(`could not forget settings for installation ${installationId}`, describeError(e));
             // Rethrow. Swallowing this returned 200, so GitHub recorded the
             // delivery as succeeded and the customer's key stayed in the database
             // with nothing left to prompt another attempt — the one failure mode
@@ -199840,12 +199994,12 @@ const robot = (app) => {
                     // An anchored comment can still be rejected (for example when the
                     // head moved on between the compare and the write). Falling back
                     // to a plain PR comment keeps the review rather than dropping it.
-                    console.error(`anchored comment for ${file.filename} failed, falling back`, e);
+                    console.error(`anchored comment for ${file.filename} failed, falling back`, describeError(e));
                     yield postFallbackComment(context, file.filename, res);
                 }
             }
             catch (e) {
-                console.error(`review ${file.filename} failed`, e);
+                console.error(`review ${file.filename} failed`, describeError(e));
             }
         }
         console.timeEnd('gpt cost');
@@ -207885,7 +208039,7 @@ var __webpack_exports__ = {};
 // This entry need to be wrapped in an IIFE because it need to be isolated against other modules in the chunk.
 (() => {
 const { run } = __nccwpck_require__(93159);
-const { robot } = __nccwpck_require__(80280);
+const { robot } = __nccwpck_require__(33507);
 
 run(robot);
 
