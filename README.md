@@ -1,4 +1,4 @@
-# CodeReview AI
+# Patchwatch
 
 > Reviews pull requests with your own OpenAI key and posts inline comments
 
@@ -166,12 +166,19 @@ rather than only here. Saving then records it explicitly, and emptying the
 box means "skip nothing" — unambiguously, since the box is never empty
 merely because nothing was configured.
 
-To review everything from a deployment-wide variable, set `IGNORE` to `none`
-(or `off`, `nothing`, `everything`) — the same vocabulary `MAX_PATCH_LENGTH`
-uses for its own opt-out. A spelled-out value is needed because an empty or
-whitespace-only `IGNORE` cannot be told apart from an unset one, and a
-variable that failed to interpolate should not silently disable the default.
-In the settings page, saving an empty list says the same thing.
+To review everything from a deployment-wide variable, set `IGNORE` to `none`,
+`off` or `nothing`. Each of those completes "ignore ___", so it reads the way
+it behaves.
+
+`IGNORE` and `MAX_PATCH_LENGTH` do not share a sentinel vocabulary. They
+overlap on `none` and `off`, but `MAX_PATCH_LENGTH` also accepts `unlimited`
+and `infinity`, which are not meaningful for a path list. Both compare
+case-insensitively and ignore surrounding whitespace.
+
+A spelled-out value is needed because an empty or whitespace-only `IGNORE`
+cannot be told apart from an unset one, and a variable that failed to
+interpolate should not silently disable the default. In the settings page,
+saving an empty list says the same thing.
 
 Note that `none/` — with a trailing slash — is a directory called `none`, not
 the sentinel.
