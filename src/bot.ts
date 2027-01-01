@@ -297,6 +297,54 @@ export const robot = (app: Probot) => {
     }
   });
 
+  // GitHub requires a Marketplace listing to subscribe to the purchase events,
+  // so that the publisher learns about plan changes and cancellations. A
+  // free-only listing has no billing to run, so this records the event and
+  // nothing more.
+  //
+  // What it deliberately does NOT do is touch stored settings. A Marketplace
+  // cancellation is not an uninstall: the customer can cancel a plan and keep
+  // the App installed, and deleting their key here would break a working
+  // installation. Key deletion belongs to installation.deleted above, which is
+  // the event that actually means the App is gone.
+  app.on(
+    [
+      'marketplace_purchase.purchased',
+      'marketplace_purchase.changed',
+      'marketplace_purchase.cancelled',
+      'marketplace_purchase.pending_change',
+      'marketplace_purchase.pending_change_cancelled',
+    ],
+    async (context) => {
+      const { action, marketplace_purchase: purchase } = context.payload;
+
+      // The account login and plan are the whole point of the notification:
+      // without them the publisher knows a plan changed but not whose. Nothing
+      // else from the payload is recorded, and the privacy policy says so.
+      //
+      // Every field is read defensively even though the webhook types mark
+      // account and plan as required, because of what throwing here would
+      // cost. This handler does nothing but log. If a payload ever arrived
+      // without one of these, an unguarded read would throw, Probot would
+      // answer 500, and — as the installation.deleted comment above spells
+      // out — GitHub does not redeliver a failed delivery on its own. So the
+      // publisher would permanently lose the notification of a plan change in
+      // exchange for one log line being complete. A degraded line that says
+      // `unknown` is strictly better than no line at all.
+      //
+      // An earlier version guarded plan and not account, which was the worst
+      // of both: it implied the field could be missing while leaving the
+      // neighbouring read able to throw. Raised in review on PR #13.
+      const account = purchase?.account;
+
+      console.info(
+        `marketplace ${action ?? 'unknown'}: ${account?.login ?? 'unknown'} ` +
+          `(${account?.type ?? 'unknown'}) on plan ` +
+          `${purchase?.plan?.name ?? 'unknown'}`,
+      );
+    },
+  );
+
   app.on(
     [
       'pull_request.opened',

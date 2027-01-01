@@ -199910,6 +199910,47 @@ const robot = (app) => {
             throw e;
         }
     }));
+    // GitHub requires a Marketplace listing to subscribe to the purchase events,
+    // so that the publisher learns about plan changes and cancellations. A
+    // free-only listing has no billing to run, so this records the event and
+    // nothing more.
+    //
+    // What it deliberately does NOT do is touch stored settings. A Marketplace
+    // cancellation is not an uninstall: the customer can cancel a plan and keep
+    // the App installed, and deleting their key here would break a working
+    // installation. Key deletion belongs to installation.deleted above, which is
+    // the event that actually means the App is gone.
+    app.on([
+        'marketplace_purchase.purchased',
+        'marketplace_purchase.changed',
+        'marketplace_purchase.cancelled',
+        'marketplace_purchase.pending_change',
+        'marketplace_purchase.pending_change_cancelled',
+    ], (context) => bot_awaiter(void 0, void 0, void 0, function* () {
+        var _d, _e, _f, _g;
+        const { action, marketplace_purchase: purchase } = context.payload;
+        // The account login and plan are the whole point of the notification:
+        // without them the publisher knows a plan changed but not whose. Nothing
+        // else from the payload is recorded, and the privacy policy says so.
+        //
+        // Every field is read defensively even though the webhook types mark
+        // account and plan as required, because of what throwing here would
+        // cost. This handler does nothing but log. If a payload ever arrived
+        // without one of these, an unguarded read would throw, Probot would
+        // answer 500, and — as the installation.deleted comment above spells
+        // out — GitHub does not redeliver a failed delivery on its own. So the
+        // publisher would permanently lose the notification of a plan change in
+        // exchange for one log line being complete. A degraded line that says
+        // `unknown` is strictly better than no line at all.
+        //
+        // An earlier version guarded plan and not account, which was the worst
+        // of both: it implied the field could be missing while leaving the
+        // neighbouring read able to throw. Raised in review on PR #13.
+        const account = purchase === null || purchase === void 0 ? void 0 : purchase.account;
+        console.info(`marketplace ${action !== null && action !== void 0 ? action : 'unknown'}: ${(_d = account === null || account === void 0 ? void 0 : account.login) !== null && _d !== void 0 ? _d : 'unknown'} ` +
+            `(${(_e = account === null || account === void 0 ? void 0 : account.type) !== null && _e !== void 0 ? _e : 'unknown'}) on plan ` +
+            `${(_g = (_f = purchase === null || purchase === void 0 ? void 0 : purchase.plan) === null || _f === void 0 ? void 0 : _f.name) !== null && _g !== void 0 ? _g : 'unknown'}`);
+    }));
     app.on([
         'pull_request.opened',
         // A reopen carries no new commit, so without this nothing would ever
@@ -199921,7 +199962,7 @@ const robot = (app) => {
         'pull_request.ready_for_review',
         'pull_request.synchronize',
     ], (context) => bot_awaiter(void 0, void 0, void 0, function* () {
-        var _d;
+        var _h;
         const repo = context.repo();
         const pull_request = context.payload.pull_request;
         // Check the payload before spending a database round trip or a comment
@@ -199934,7 +199975,7 @@ const robot = (app) => {
         }
         const target_label = process.env.TARGET_LABEL;
         if (target_label &&
-            (!((_d = pull_request.labels) === null || _d === void 0 ? void 0 : _d.length) ||
+            (!((_h = pull_request.labels) === null || _h === void 0 ? void 0 : _h.length) ||
                 pull_request.labels.every((label) => label.name !== target_label))) {
             console.log('no target label attached');
             return 'no target label attached';
