@@ -11,6 +11,26 @@ import { escapeHtml } from './http.js';
  * rather than a constant baked into the shell.
  */
 
+/**
+ * The product name, in one place.
+ *
+ * It was in seven: two policy page titles, four settings page titles and two
+ * headings. A rename touched action.yml and left the rest behind, so a
+ * customer arriving from the Marketplace met one name on the entry and
+ * another on the page they landed on. action.yml's own comment asked for the
+ * name to stay aligned with the settings pages, the README and the listing;
+ * a comment could not enforce it, and a constant can.
+ *
+ * It has now been renamed twice, which is the argument for keeping it here
+ * rather than recording each spelling in prose: the next change is this line
+ * and nothing else.
+ *
+ * action.yml, the README and the listing are not TypeScript and cannot import
+ * this, so a test asserts they agree with it rather than trusting anyone to
+ * remember.
+ */
+export const PRODUCT_NAME = 'TCA Pathwatch';
+
 const STYLES = `
   :root { color-scheme: light dark; }
   * { box-sizing: border-box; }
